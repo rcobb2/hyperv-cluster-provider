@@ -49,7 +49,7 @@ jobs:
           cat .goreleaser.yml .github/goreleaser-sign.yml > "$RUNNER_TEMP/goreleaser.yml"
           echo "GORELEASER_CONFIG=$RUNNER_TEMP/goreleaser.yml" >> "$GITHUB_ENV"
 
-      - uses: goreleaser/goreleaser-action@v6
+      - uses: goreleaser/goreleaser-action@v7
         with:
           distribution: goreleaser
           version: '~> v2'
