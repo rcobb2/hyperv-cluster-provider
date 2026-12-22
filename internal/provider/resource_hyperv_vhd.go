@@ -10,14 +10,14 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/taliesins/terraform-provider-hyperv/api"
+	"github.com/rcobb2/hyperv-cluster-provider/api"
 )
 
 const (
 	ReadVhdTimeout   = 1 * time.Minute
 	CreateVhdTimeout = 5 * time.Minute
 	UpdateVhdTimeout = 5 * time.Minute
-	DeleteVhdTimeout = 1 * time.Minute
+	DeleteVhdTimeout = 3 * time.Minute // the delete retries a held file for up to a minute
 )
 
 func resourceHyperVVhd() *schema.Resource {
@@ -29,6 +29,7 @@ func resourceHyperVVhd() *schema.Resource {
 			Update: schema.DefaultTimeout(UpdateVhdTimeout),
 			Delete: schema.DefaultTimeout(DeleteVhdTimeout),
 		},
+		CustomizeDiff: warnVhdTypeIgnored,
 		CreateContext: resourceHyperVVhdCreate,
 		ReadContext:   resourceHyperVVhdRead,
 		UpdateContext: resourceHyperVVhdUpdate,
@@ -60,6 +61,10 @@ func resourceHyperVVhd() *schema.Resource {
 			"source": {
 				Type:     schema.TypeString,
 				Optional: true,
+				// Create-only input: once the disk exists (it has an ID) the value is
+				// never compared, so adopted/imported/cloned disks and later edits to
+				// the template path never plan a change or a re-copy.
+				DiffSuppressFunc: suppressWhenVhdExists,
 				ConflictsWith: []string{
 					"source_vm",
 					"parent_path",
@@ -90,13 +95,14 @@ func resourceHyperVVhd() *schema.Resource {
 			"vhd_type": {
 				Type:             schema.TypeString,
 				Optional:         true,
-				Default:          api.VhdType_name[api.VhdType_Dynamic],
+				Computed:         true,
+				DiffSuppressFunc: suppressWhenVhdExists,
 				ValidateDiagFunc: StringKeyInMap(api.VhdType_value, true),
 				ConflictsWith: []string{
 					"source",
 					"source_vm",
 				},
-				Description: "This field is mutually exclusive with the fields `source`, `source_vm`, `parent_path`. Valid values to use are `Unknown`, `Fixed`, `Dynamic`, `Differencing`.",
+				Description: "This field is mutually exclusive with the fields `source`, `source_vm`, `parent_path`. Valid values to use are `Unknown`, `Fixed`, `Dynamic`, `Differencing`. Only used when the disk is created (defaults to `Dynamic`, or `Differencing` with `parent_path`). Changing it on an existing disk is never applied (the disk is not converted), so adopted Fixed disks stay Fixed; the value read from Hyper-V is kept in state.",
 			},
 			"parent_path": {
 				Type:     schema.TypeString,
@@ -184,6 +190,15 @@ func resourceHyperVVhd() *schema.Resource {
 				ValidateDiagFunc: IntInSlice([]int{0, 512, 4096}),
 				Description:      "This field is mutually exclusive with the fields	`source`, `source_vm`, `parent_path`. Specifies the physical sector size, in bytes. Valid values to use are `0`, `512`, `4096`.",
 			},
+			"reset_disk_identifier": {
+				Type:     schema.TypeBool,
+				Optional: true,
+				Default:  false,
+				// Create-only, like source: never compared once the disk exists, never
+				// ForceNew; read never touches it and import leaves it false.
+				DiffSuppressFunc: suppressWhenVhdExists,
+				Description:      "When true, reset the disk identifier (`Set-VHD -ResetDiskIdentifier`) right after the disk is created, so a cloned disk (`source`) does not share its template's identifier. Create-only: ignored once the disk exists. Refused if the disk is attached to any VM (every Up cluster member is checked); a failed reset leaves the disk tainted.",
+			},
 			"exists": {
 				Type:        schema.TypeBool,
 				Computed:    true,
@@ -191,6 +206,25 @@ func resourceHyperVVhd() *schema.Resource {
 			},
 		},
 	}
+}
+
+// suppressWhenVhdExists suppresses every diff once the disk has been created or
+// imported (ID set). Used for create-only inputs.
+func suppressWhenVhdExists(k, oldValue, newValue string, d *schema.ResourceData) bool {
+	return d.Id() != ""
+}
+
+// resolveVhdType returns the VHD type to create with. vhd_type is
+// Optional+Computed, so unset arrives as an empty string; fall back to what
+// upstream's schema Default produced (Dynamic, or Differencing for a child).
+func resolveVhdType(vhdType, parentPath string) api.VhdType {
+	if vhdType == "" {
+		if parentPath != "" {
+			return api.VhdType_Differencing
+		}
+		return api.VhdType_Dynamic
+	}
+	return api.ToVhdType(vhdType)
 }
 
 func resourceHyperVVhdCreate(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
@@ -219,8 +253,8 @@ func resourceHyperVVhdCreate(ctx context.Context, d *schema.ResourceData, meta i
 	source := (d.Get("source")).(string)
 	sourceVm := (d.Get("source_vm")).(string)
 	sourceDisk := (d.Get("source_disk")).(int)
-	vhdType := api.ToVhdType((d.Get("vhd_type")).(string))
 	parentPath := (d.Get("parent_path")).(string)
+	vhdType := resolveVhdType((d.Get("vhd_type")).(string), parentPath)
 	size := uint64((d.Get("size")).(int))
 	blockSize := uint32((d.Get("block_size")).(int))
 	logicalSectorSize := uint32((d.Get("logical_sector_size")).(int))
@@ -232,6 +266,10 @@ func resourceHyperVVhdCreate(ctx context.Context, d *schema.ResourceData, meta i
 		return diag.FromErr(err)
 	}
 
+	// Record the disk in state as soon as it exists so a failed resize or reset
+	// taints it instead of orphaning it.
+	d.SetId(path)
+
 	if size > 0 && parentPath == "" {
 		// Update vhd size
 		err = c.ResizeVhd(ctx, path, size)
@@ -241,7 +279,14 @@ func resourceHyperVVhdCreate(ctx context.Context, d *schema.ResourceData, meta i
 		}
 	}
 
-	d.SetId(path)
+	if d.Get("reset_disk_identifier").(bool) {
+		if err := guardVhdUnattached(ctx, meta, path, "reset the disk identifier of"); err != nil {
+			return diag.FromErr(err)
+		}
+		if err := c.ResetVhdDiskIdentifier(ctx, path); err != nil {
+			return diag.FromErr(err)
+		}
+	}
 	log.Printf("[INFO][hyperv][create] created hyperv vhd: %#v", d)
 
 	return resourceHyperVVhdRead(ctx, d, meta)
@@ -316,8 +361,8 @@ func resourceHyperVVhdUpdate(ctx context.Context, d *schema.ResourceData, meta i
 	source := (d.Get("source")).(string)
 	sourceVm := (d.Get("source_vm")).(string)
 	sourceDisk := (d.Get("source_disk")).(int)
-	vhdType := api.ToVhdType((d.Get("vhd_type")).(string))
 	parentPath := (d.Get("parent_path")).(string)
+	vhdType := resolveVhdType((d.Get("vhd_type")).(string), parentPath)
 	size := uint64((d.Get("size")).(int))
 	blockSize := uint32((d.Get("block_size")).(int))
 	logicalSectorSize := uint32((d.Get("logical_sector_size")).(int))
@@ -357,6 +402,10 @@ func resourceHyperVVhdDelete(ctx context.Context, d *schema.ResourceData, meta i
 
 	path := d.Id()
 
+	if err := guardVhdUnattached(ctx, meta, path, "delete"); err != nil {
+		return diag.FromErr(err)
+	}
+
 	err := c.DeleteVhd(ctx, path)
 
 	if err != nil {
@@ -364,5 +413,26 @@ func resourceHyperVVhdDelete(ctx context.Context, d *schema.ResourceData, meta i
 	}
 
 	log.Printf("[INFO][hyperv][delete] deleted hyperv vhd: %#v", d)
+	return nil
+}
+
+// warnVhdTypeIgnored logs when the configured vhd_type differs from the disk's
+// actual type. SDKv2's CustomizeDiff cannot return warnings, so this goes to
+// the provider log only; the diff itself is suppressed (see vhd_type).
+func warnVhdTypeIgnored(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
+	if d.Id() == "" {
+		return nil
+	}
+	raw := d.GetRawConfig()
+	if raw.IsNull() || !raw.IsKnown() || !raw.Type().IsObjectType() {
+		return nil
+	}
+	cfg := raw.GetAttr("vhd_type")
+	if cfg.IsNull() || !cfg.IsKnown() {
+		return nil
+	}
+	if actual, ok := d.Get("vhd_type").(string); ok && !strings.EqualFold(actual, cfg.AsString()) {
+		log.Printf("[WARN][hyperv] vhd_type %q configured for existing disk %s but it is %q; vhd_type is create-only and the disk will not be converted", cfg.AsString(), d.Id(), actual)
+	}
 	return nil
 }

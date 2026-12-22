@@ -159,7 +159,7 @@ func New(version string, commit string) func() *schema.Provider {
 					Type:        schema.TypeString,
 					Optional:    true,
 					DefaultFunc: schema.EnvDefaultFunc("HYPERV_CACERT_PATH", DefaultCACertFile),
-					Description: "The path to the ca certificates to use for HyperV api calls. Can also be sourced from the `HYPERV_CACERT_PATH` environment variable otherwise defaults to empty string.",
+					Description: "The path to the ca certificates to use for HyperV api calls. Can also be sourced from the `HYPERV_CACERT_PATH` environment variable otherwise defaults to empty string. In cluster mode (`nodes`), a node without a `tls_fingerprints` pin is trusted if its certificate chains to this CA for its own name; the CA may also be given as PEM content in `HYPERV_CACERT_PEM`.",
 				},
 
 				"cert_path": {
@@ -177,10 +177,12 @@ func New(version string, commit string) func() *schema.Provider {
 				},
 
 				"script_path": {
-					Type:        schema.TypeString,
-					Optional:    true,
-					DefaultFunc: schema.EnvDefaultFunc("HYPERV_SCRIPT_PATH", DefaultScriptPath),
-					Description: "The path used to copy scripts meant for remote execution for HyperV api calls. Can also be sourced from the `HYPERV_SCRIPT_PATH` environment variable otherwise defaults to `C:/Temp/terraform_%RAND%.cmd`.",
+					Type:     schema.TypeString,
+					Optional: true,
+					// No default: a deprecated attribute with a default counts as
+					// set, so every configuration got the deprecation warning.
+					Deprecated:  "Scripts are no longer uploaded in cluster mode (`nodes` set) and this setting is ignored there; the elevated scheduled-task execution is not used either. Kept so existing configuration and state load unchanged.",
+					Description: "Ignored. Upstream copied scripts to this path for remote execution; scripts now run inline.",
 				},
 
 				"timeout": {
@@ -189,6 +191,36 @@ func New(version string, commit string) func() *schema.Provider {
 					DefaultFunc: schema.EnvDefaultFunc("HYPERV_TIMEOUT", DefaultTimeoutString),
 					Description: "The timeout to wait for the connection to become available for HyperV api calls. Should be provided as a string like 30s or 5m. Can also be sourced from the `HYPERV_TIMEOUT` environment variable otherwise defaults to `30s`.",
 				},
+
+				// Cluster-aware attributes. Ignored by the SDKv2 code; consumed by the
+				// framework provider (internal/fwprovider). They exist here so both muxed
+				// provider schemas are identical.
+				"nodes": {
+					Type:        schema.TypeList,
+					Optional:    true,
+					Elem:        &schema.Schema{Type: schema.TypeString},
+					Description: "Ordered cluster node FQDNs used by the cluster resources. Cluster-wide operations use the first node that connects. When unset, `host` is used as the single seed node.",
+				},
+
+				"tls_fingerprints": {
+					Type:        schema.TypeMap,
+					Optional:    true,
+					Elem:        &schema.Schema{Type: schema.TypeString},
+					Description: "Map of node FQDN to lowercase hex SHA-256 of the node's leaf certificate (DER). Used by the cluster resources; a pinned node must match its pin, a node without one must chain to the `cacert_path` CA, else it fails closed unless `insecure` is true. When unset, read from `HYPERV_TLS_FINGERPRINTS` (a JSON object).",
+				},
+
+				"timeout_seconds": {
+					Type:        schema.TypeInt,
+					Optional:    true,
+					Description: "Per-operation timeout in seconds for the cluster resources. Defaults to 120.",
+				},
+
+				"rubrik_credentials": {
+					Type:        schema.TypeString,
+					Optional:    true,
+					Sensitive:   true,
+					Description: "Rubrik Security Cloud service-account JSON (client_id, client_secret, name, access_token_uri), the same content the Polaris provider takes. Only used by the hyperv_rubrik_vm data source. Defaults to RUBRIK_POLARIS_SERVICEACCOUNT_CREDENTIALS, then the file named by RUBRIK_POLARIS_SERVICEACCOUNT_FILE.",
+				},
 			},
 
 			ResourcesMap: map[string]*schema.Resource{
@@ -196,15 +228,25 @@ func New(version string, commit string) func() *schema.Provider {
 				"hyperv_machine_instance": resourceHyperVMachineInstance(),
 				"hyperv_vhd":              resourceHyperVVhd(),
 				"hyperv_iso_image":        resourceHyperVIsoImage(),
+				"hyperv_vm_power":         resourceHyperVVmPower(),
 			},
 			DataSourcesMap: map[string]*schema.Resource{
 				"hyperv_network_switch":   dataSourceHyperVNetworkSwitch(),
 				"hyperv_machine_instance": dataSourceHyperVMachineInstance(),
 				"hyperv_vhd":              dataSourceHyperVVhd(),
+				"hyperv_nodes":            dataSourceHyperVNodes(),
+				"hyperv_csvs":             dataSourceHyperVCsvs(),
+				"hyperv_switches":         dataSourceHyperVSwitches(),
 			},
 		}
 
 		provider.ConfigureContextFunc = configure(version, commit, provider)
+		for _, r := range provider.ResourcesMap {
+			surfaceDiscoveryWarnings(r)
+		}
+		for _, r := range provider.DataSourcesMap {
+			surfaceDiscoveryWarnings(r)
+		}
 
 		return provider
 	}
@@ -283,6 +325,29 @@ func configure(version string, commit string, provider *schema.Provider) func(co
 			Timeout:          resourceData.Get("timeout").(string),
 		}
 
+		if nodes, ok := resourceData.Get("nodes").([]interface{}); ok && len(nodes) > 0 {
+			// Cluster mode: ClusterClient + inline executor. Everything else
+			// below is the unchanged single-host path.
+			for _, n := range nodes {
+				config.Nodes = append(config.Nodes, n.(string))
+			}
+			config.TLSFingerprints = map[string]string{}
+			if pins, ok := resourceData.Get("tls_fingerprints").(map[string]interface{}); ok {
+				for k, v := range pins {
+					config.TLSFingerprints[k] = v.(string)
+				}
+			}
+			config.TimeoutSeconds = resourceData.Get("timeout_seconds").(int)
+			client, warnings, err := config.ClusterClient(context)
+			if err != nil {
+				return nil, append(diags, diag.FromErr(err)...)
+			}
+			for _, w := range warnings {
+				diags = append(diags, diag.Diagnostic{Severity: diag.Warning, Summary: w})
+			}
+			return client, diags
+		}
+
 		client, err := config.Client()
 		if err != nil {
 			return nil, diag.FromErr(err)
@@ -290,4 +355,38 @@ func configure(version string, commit string, provider *schema.Provider) func(co
 
 		return client, diags
 	}
+}
+
+// warningSource is implemented by the lazy cluster client: it hands out, once,
+// the warnings member discovery produced when the first operation needing a
+// host triggered it.
+type warningSource interface{ TakeWarnings() []string }
+
+// surfaceDiscoveryWarnings wraps the CRUD functions of r so that discovery
+// warnings (e.g. a member skipped for lacking a tls_fingerprints pin), which
+// used to appear at configure, are attached as warning diagnostics to the
+// first operation that ran discovery (they are also logged at WARN).
+func surfaceDiscoveryWarnings(r *schema.Resource) {
+	wrap := func(f *schema.CreateContextFunc) {
+		if *f == nil {
+			return
+		}
+		inner := *f
+		*f = func(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
+			return withDiscoveryWarnings(inner(ctx, d, meta), meta)
+		}
+	}
+	wrap(&r.CreateContext)
+	wrap((*schema.CreateContextFunc)(&r.ReadContext))
+	wrap((*schema.CreateContextFunc)(&r.UpdateContext))
+	wrap((*schema.CreateContextFunc)(&r.DeleteContext))
+}
+
+func withDiscoveryWarnings(diags diag.Diagnostics, meta interface{}) diag.Diagnostics {
+	if ws, ok := meta.(warningSource); ok {
+		for _, w := range ws.TakeWarnings() {
+			diags = append(diags, diag.Diagnostic{Severity: diag.Warning, Summary: w})
+		}
+	}
+	return diags
 }

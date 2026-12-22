@@ -45,3 +45,6 @@ website/vendor
 /.vs
 /.idea
 /.terraform
+*.tfstate*
+terraform.tfvars
+/mirror/

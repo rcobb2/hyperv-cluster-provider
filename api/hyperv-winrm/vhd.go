@@ -3,9 +3,11 @@ package hyperv_winrm
 import (
 	"context"
 	"encoding/json"
+	"regexp"
+	"strings"
 	"text/template"
 
-	"github.com/taliesins/terraform-provider-hyperv/api"
+	"github.com/rcobb2/hyperv-cluster-provider/api"
 )
 
 type existsVhdArgs struct {
@@ -381,25 +383,125 @@ func (c *ClientConfig) GetVhd(ctx context.Context, path string) (result api.Vhd,
 }
 
 type deleteVhdArgs struct {
-	Path string
+	Path         string
+	NamePattern  string
+	RetrySeconds int
 }
 
+// DeleteVhdRetrySeconds bounds how long DeleteVhd keeps retrying a file that
+// is still held open (vmwp can release the handle a moment after Remove-VM).
+const DeleteVhdRetrySeconds = 60
+
+// psSingleQuoted escapes s for use inside a PowerShell single-quoted literal
+// (the typographic single quotes count as quotes there too).
+func psSingleQuoted(s string) string {
+	r := strings.NewReplacer("'", "''", "\u2018", "\u2018\u2018", "\u2019", "\u2019\u2019", "\u201a", "\u201a\u201a", "\u201b", "\u201b\u201b")
+	return r.Replace(s)
+}
+
+// VhdFileNamePattern returns the regular expression DeleteVhd matches file
+// names against for the disk at path: the disk's own file name exactly, or
+// its checkpoint files <base>_<GUID>.avhd(x), compared case-insensitively. A
+// plain prefix match would let deleting web01.vhdx also delete
+// web01-data.vhdx, web01_data.vhdx or web01.iso; this cannot. The pattern is
+// in the syntax common to .NET and Go regexp.
+func VhdFileNamePattern(path string) string {
+	name := path
+	if i := strings.LastIndexAny(name, "\\/"); i >= 0 {
+		name = name[i+1:]
+	}
+	base, ext := name, ""
+	if i := strings.LastIndexByte(name, '.'); i > 0 {
+		base, ext = name[:i], name[i:]
+	}
+	own := regexp.QuoteMeta(base + ext)
+	checkpoint := regexp.QuoteMeta(base) + `_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.avhdx?`
+	return "(?i)^(" + own + "|" + checkpoint + ")$"
+}
+
+// Fork: the upstream script removed every file in the directory whose
+// base name merely started with the disk's name, with no check that a VM still
+// had the disk open. This one (1) refuses if a VM on this host has the disk
+// attached, (2) matches the exact base name (see VhdFileNamePattern), (3)
+// retries a sharing violation (HResult 0x80070020, -2147024864) with backoff
+// for RetrySeconds, and (4) treats an absent file or directory as success.
 var deleteVhdTemplate = template.Must(template.New("DeleteVhd").Parse(`
 $ErrorActionPreference = 'Stop'
 
-$targetDirectory = (split-path '{{.Path}}' -Parent)
-$targetName = (split-path '{{.Path}}' -Leaf)
-$targetName = $targetName.Substring(0,$targetName.LastIndexOf('.')).split('\')[-1]
+$path = '{{.Path}}'.Replace('/', '\')
+$pattern = '{{.NamePattern}}'
 
-Get-ChildItem -Path $targetDirectory |?{$_.BaseName.StartsWith($targetName)} | %{
-	Remove-Item $_.FullName -Force
+foreach ($vm in @(Get-VM)) {
+	foreach ($d in @($vm | Get-VMHardDiskDrive)) {
+		if ($d.Path -and ($d.Path.Replace('/', '\') -ieq $path)) {
+			throw "Refusing to delete $($path): it is attached to VM '$($vm.Name)' on node $($env:COMPUTERNAME) (state $($vm.State))"
+		}
+	}
+}
+
+$dir = [System.IO.Path]::GetDirectoryName($path)
+if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return }
+
+$deadline = (Get-Date).AddSeconds({{.RetrySeconds}})
+$delay = 1
+foreach ($f in @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -match $pattern })) {
+	while ($true) {
+		if (-not (Test-Path -LiteralPath $f.FullName)) { break }
+		try { Remove-Item -LiteralPath $f.FullName -Force; break }
+		catch {
+			$e = $_.Exception
+			$busy = ($e.HResult -eq -2147024864) -or ("$($e.Message)" -match 'being used by another process')
+			if (-not $busy -or (Get-Date) -ge $deadline) { throw }
+			Start-Sleep -Seconds $delay
+			$delay = [Math]::Min($delay * 2, 8)
+		}
+	}
 }
 `))
 
 func (c *ClientConfig) DeleteVhd(ctx context.Context, path string) (err error) {
 	err = c.WinRmClient.RunFireAndForgetScript(ctx, deleteVhdTemplate, deleteVhdArgs{
-		Path: path,
+		Path:         psSingleQuoted(path),
+		NamePattern:  psSingleQuoted(VhdFileNamePattern(path)),
+		RetrySeconds: DeleteVhdRetrySeconds,
 	})
 
 	return err
+}
+
+type resetVhdDiskIdentifierArgs struct {
+	Path string
+}
+
+// Port of terraform-hyperv's scripts/reset_disk_id.py: refuse a disk that is
+// attached or that a VM on this host has, then reset its DiskIdentifier. The
+// Set-VHD -ResetDiskIdentifier behaviour is written from the cmdlet
+// documentation, not verified live. In cluster mode the provider has already
+// scanned every Up member (Ext.VhdAttachments); this is the whole guard in
+// single-host mode.
+var resetVhdDiskIdentifierTemplate = template.Must(template.New("ResetVhdDiskIdentifier").Parse(`
+$ErrorActionPreference = 'Stop'
+
+$path = '{{.Path}}'.Replace('/', '\')
+
+foreach ($vm in @(Get-VM)) {
+	foreach ($d in @($vm | Get-VMHardDiskDrive)) {
+		if ($d.Path -and ($d.Path.Replace('/', '\') -ieq $path)) {
+			throw "Refusing to reset the disk identifier of $($path): it is attached to VM '$($vm.Name)' on node $($env:COMPUTERNAME) (state $($vm.State))"
+		}
+	}
+}
+
+$vhd = Get-VHD -Path $path
+if ($vhd.Attached) {
+	throw "Refusing to reset the disk identifier of $($path): it is attached (mounted) on node $($env:COMPUTERNAME)"
+}
+
+Set-VHD -Path $path -ResetDiskIdentifier -Force
+`))
+
+func (c *ClientConfig) ResetVhdDiskIdentifier(ctx context.Context, path string) (err error) {
+	return c.WinRmClient.RunFireAndForgetScript(ctx, resetVhdDiskIdentifierTemplate, resetVhdDiskIdentifierArgs{
+		Path: psSingleQuoted(path),
+	})
 }

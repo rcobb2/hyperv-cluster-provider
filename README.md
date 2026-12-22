@@ -1,3 +1,23 @@
+# rcobb2/hyperv
+
+A cluster-aware fork of
+[taliesins/terraform-provider-hyperv](https://github.com/taliesins/terraform-provider-hyperv).
+It adds Hyper-V failover-cluster placement (`hyperv_vm_role`,
+`hyperv_owner_nodes`, `hyperv_affinity_rule`) next to the upstream resources,
+served together through `terraform-plugin-mux`. Provider address:
+`registry.terraform.io/rcobb2/hyperv`.
+
+- Design and build plan: [docs/DESIGN.md](docs/DESIGN.md).
+- Licence: MPL-2.0 (see [LICENSE](LICENSE)); upstream files keep their notices.
+- Credit: the SDKv2 provider, `api/` and `powershell/` are Taliesin Sisson's
+  upstream work.
+- Build: `make build`, `make test`, `make install-dev`.
+- Notes on the cluster resources are at the end of this file.
+- Built and run in production by Ross Cobb (@rcobb2) for a six-node Hyper-V
+  failover cluster managed with Terraform.
+
+---
+
 HyperV Terraform Provider
 =========================
 
@@ -235,3 +255,126 @@ To view powershell commands that are sent:
 ```
 set WINRMCP_DEBUG=TRUE
 ```
+
+---
+
+# Cluster placement resources (framework provider, internal/fwprovider)
+
+Terraform provider for Windows Server failover-cluster placement objects on the
+Hyper-V failover cluster: VM cluster roles, preferred owner nodes and
+affinity rules. Replaces a helper script called through `local-exec`.
+
+Provider address: `registry.terraform.io/rcobb2/hyperv`.
+Status: in production use; unit-tested with offline fakes of the WinRM layer.
+
+## How it talks to the cluster
+
+- WinRM over HTTPS (5986), **NTLM** auth (no CredSSP), username like `EXAMPLE\svc-hyperv`.
+- Scripts run as `powershell.exe -NoProfile -NonInteractive -EncodedCommand ...` and emit one line of JSON.
+  Encoded command lines are limited by cmd.exe (8191 chars), so scripts are kept under ~2900 bytes.
+- Cluster cmdlets never use `-Cluster` (it causes a Kerberos double hop); they act on the cluster of
+  the node they run on. `Get-VM` / `Add-ClusterVirtualMachineRole` run on the node hosting the VM,
+  found by trying `Get-VM -Id` on each node.
+- **Node failover**: cluster-wide operations try `nodes` in order and cache the first that connects.
+  Connection/TLS/auth errors go to the next node; PowerShell errors are returned immediately.
+- **Certificate pinning**: node certs are self-signed, so standard verification is replaced by a
+  SHA-256 pin of the leaf certificate (`tls_fingerprints`). Nodes without a pin fail closed unless
+  `insecure = true` (which never overrides a configured pin).
+
+Get a pin (from a trusted machine):
+
+```sh
+openssl s_client -connect hv-node02.example.com:5986 </dev/null 2>/dev/null \
+  | openssl x509 -outform DER | shasum -a 256
+```
+
+## Provider configuration
+
+```hcl
+provider "hyperv" {
+  nodes            = ["hv-node02.example.com", "hv-node01.example.com"] # optional, ordered; defaults to the single seed `host`
+  user             = "EXAMPLE\\svc-hyperv"   # env HYPERV_USER, then TF_VAR_hyperv_user
+  password         = var.hyperv_password # sensitive; env HYPERV_PASSWORD, then TF_VAR_hyperv_password
+  port             = 5986
+  tls_fingerprints = { "hv-node02.example.com" = "<sha256 of the leaf cert>" }
+  insecure         = false
+  timeout_seconds  = 120
+  # rubrik_credentials = file("rsc-service-account.json") # only for data.hyperv_rubrik_vm; env RUBRIK_POLARIS_SERVICEACCOUNT_CREDENTIALS / _FILE
+}
+```
+
+## Resources
+
+### `hyperv_vm_role`
+`vm_name` (required, replace), `vm_id` (required GUID, replace); computed `id` (= group name), `owner_node`.
+Create is "ensure": finds the VM's host node, removes a stale role (same name, different VmId; VM untouched),
+adds the role if absent. Read drops the resource from state if the role is gone or its VmId differs.
+Delete removes only the cluster role, never the VM.
+Import: `terraform import hyperv_vm_role.x <vm_name>`.
+
+### `hyperv_owner_nodes`
+`group` (required, replace), `owners` (required, ordered, non-empty list of node short names).
+Manages **preferred owners only** (never possible owners or AutoFailback). The cluster reports names
+uppercase; comparison is case-insensitive. Delete resets the preference list with
+`Set-ClusterOwnerNode -Owners ''` (verified on hv-cluster01; `@()` and `$null` are rejected).
+Import: `terraform import hyperv_owner_nodes.x <group>`.
+
+Removing a VM role (`hyperv_vm_role` replace/destroy) also drops the VM from its affinity
+rules and clears its preferred owners. The next plan shows that drift; add
+`lifecycle { replace_triggered_by = [hyperv_vm_role.<vm>] }` on dependent `owner_nodes`
+if they should be re-applied in the same run.
+
+Notes from live testing (2026-12-03, hv-cluster01):
+- `Add-ClusterVirtualMachineRole` writes a CLIXML *warning* to stderr for a powered-off VM and
+  still succeeds; only non-zero exits or CLIXML `Error` records are treated as failures.
+- hv-node03 drops 5986 traffic (no HTTPS listener), so the dial timeout is 5s and unreachable
+  nodes are remembered for the rest of the run.
+
+### `hyperv_affinity_rule`
+`name` (required, replace), `rule_type` (default `DifferentNode`; replace), `soft_anti_affinity` (default true),
+`enabled` (default true), `groups` (required set, min 1).
+Create fails if a rule with that name exists (never silently adopted) - import it instead.
+Group changes are applied as add-then-remove diffs.
+Import (names may have spaces): `terraform import hyperv_affinity_rule.x "Zabbix Test Split"`.
+
+## Development / local install
+
+```sh
+make test        # go test ./...
+make vet
+make build       # ./bin/terraform-provider-hyperv
+make install-dev # builds, then prints a ~/.terraformrc dev_overrides snippet (does not write it)
+```
+
+Add the printed snippet to `~/.terraformrc`:
+
+```hcl
+provider_installation {
+  dev_overrides {
+    "registry.terraform.io/rcobb2/hyperv" = "/path/to/terraform-provider-hyperv/bin"
+  }
+  direct {}
+}
+```
+
+With dev_overrides, skip `terraform init` for this provider. See `examples/afftest/main.tf`.
+
+## Releasing
+
+Releases are cut by tagging. Use semver; while the provider is 0.x, a patch
+(`v0.1.1`) is a fix and a minor (`v0.2.0`) may need configuration changes.
+
+```sh
+git tag v0.1.1
+git push origin v0.1.1
+```
+
+The `release` workflow runs the unit tests, then goreleaser publishes a GitHub
+release with `terraform-provider-hyperv_<version>_<os>_<arch>.zip` for
+darwin/linux/windows (amd64, arm64), `..._SHA256SUMS` and
+`..._manifest.json`. Consumers using the `iac` CLI pick the new version up on
+`iac init` within their constraint (e.g. `~> 0.1.0` takes patch releases only).
+
+SHA256SUMS is signed only if the repository has the secret `GPG_PRIVATE_KEY`
+(and optionally `GPG_PASSPHRASE`); without it the release is unsigned. Try a
+build locally with `make release-snapshot` (output in `dist/`).

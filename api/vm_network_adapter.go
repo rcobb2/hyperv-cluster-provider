@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
@@ -136,19 +137,98 @@ func DiffSuppressVmStaticMacAddress(key, old, new string, d *schema.ResourceData
 		return true
 	}
 
-	return new == old
+	return MacAddressesEqual(old, new)
+}
+
+// DiffSuppressVmDynamicMacAddress stops dynamic_mac_address flip-flopping when a
+// static MAC is configured: if the configured static MAC already matches the
+// MAC Hyper-V reports, the dynamic flag carries no information and is ignored.
+func DiffSuppressVmDynamicMacAddress(key, old, new string, d *schema.ResourceData) bool {
+	prefix := strings.TrimSuffix(key, "dynamic_mac_address")
+	oldMac, newMac := d.GetChange(prefix + "static_mac_address")
+	o, _ := oldMac.(string)
+	n, _ := newMac.(string)
+	return n != "" && MacAddressesEqual(o, n)
+}
+
+// DiffSuppressVmResourcePoolName treats the Primordial pool and the empty
+// string as the same thing (Hyper-V reports one or the other depending on how
+// the adapter was created).
+func DiffSuppressVmResourcePoolName(key, old, new string, d *schema.ResourceData) bool {
+	isDefault := func(s string) bool { return s == "" || strings.EqualFold(s, "Primordial") }
+	return isDefault(old) && isDefault(new)
+}
+
+// Upstream's old schema defaults for attributes that are now Optional+Computed.
+// They are applied in code when the attribute is unknown in the plan (a new
+// NIC with the attribute unset), so new VMs behave exactly as before while
+// existing NICs keep whatever Hyper-V reports.
+const (
+	upstreamDefaultAllowTeaming           = "On"
+	upstreamDefaultIovWeight              = 100
+	upstreamDefaultIovInterruptModeration = "Off"
+)
+
+// NicAttrUnknownInPlan reports whether attr of network_adaptors[index] is
+// unknown in the raw plan (i.e. unset in config on a new NIC).
+func NicAttrUnknownInPlan(plan cty.Value, index int, attr string) bool {
+	if plan.IsNull() || !plan.IsKnown() || !plan.Type().IsObjectType() || !plan.Type().HasAttribute("network_adaptors") {
+		return false
+	}
+	l := plan.GetAttr("network_adaptors")
+	if l.IsNull() || !l.IsKnown() || !l.CanIterateElements() {
+		return false
+	}
+	i := 0
+	for it := l.ElementIterator(); it.Next(); i++ {
+		if i != index {
+			continue
+		}
+		_, el := it.Element()
+		if el.IsNull() || !el.IsKnown() || !el.Type().IsObjectType() || !el.Type().HasAttribute(attr) {
+			return false
+		}
+		return !el.GetAttr(attr).IsKnown()
+	}
+	return false
 }
 
 func ExpandNetworkAdapters(d *schema.ResourceData) ([]VmNetworkAdapter, error) {
+	plan := d.GetRawPlan()
+	return ExpandNetworkAdaptersWith(d, func(index int, attr string) bool {
+		return NicAttrUnknownInPlan(plan, index, attr)
+	})
+}
+
+// ExpandNetworkAdaptersWith is ExpandNetworkAdapters with an explicit
+// "attribute is unset on a new NIC" predicate.
+func ExpandNetworkAdaptersWith(d *schema.ResourceData, unset func(index int, attr string) bool) ([]VmNetworkAdapter, error) {
 	expandedNetworkAdapters := make([]VmNetworkAdapter, 0)
 
 	if v, ok := d.GetOk("network_adaptors"); ok {
 		networkAdapters := v.([]interface{})
 
-		for _, networkAdapter := range networkAdapters {
+		for nicIndex, networkAdapter := range networkAdapters {
 			networkAdapter, ok := networkAdapter.(map[string]interface{})
 			if !ok {
 				return nil, fmt.Errorf("[ERROR][hyperv] network_adaptors should be a Hash - was '%+v'", networkAdapter)
+			}
+
+			// d.Get may hand back a cached map; never mutate it in place.
+			copied := make(map[string]interface{}, len(networkAdapter))
+			for k, v := range networkAdapter {
+				copied[k] = v
+			}
+			networkAdapter = copied
+
+			if unset(nicIndex, "allow_teaming") {
+				networkAdapter["allow_teaming"] = upstreamDefaultAllowTeaming
+			}
+			if unset(nicIndex, "iov_weight") {
+				networkAdapter["iov_weight"] = upstreamDefaultIovWeight
+			}
+			if unset(nicIndex, "iov_interrupt_moderation") {
+				networkAdapter["iov_interrupt_moderation"] = upstreamDefaultIovInterruptModeration
 			}
 
 			mandatoryFeatureIdSet := networkAdapter["mandatory_feature_id"].(*schema.Set).List()
@@ -215,7 +295,9 @@ func ExpandNetworkAdapters(d *schema.ResourceData) ([]VmNetworkAdapter, error) {
 
 func FlattenMandatoryFeatureIds(mandatoryFeatureIdStrings []string) *schema.Set {
 	if mandatoryFeatureIdStrings == nil || len(mandatoryFeatureIdStrings) < 1 {
-		return nil
+		// Fork: an empty set, not nil, so state records [] and a config
+		// that omits it (or sets []) plans no change.
+		return schema.NewSet(schema.HashString, []interface{}{})
 	}
 
 	var mandatoryFeatureIds []interface{}

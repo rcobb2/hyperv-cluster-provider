@@ -26,7 +26,6 @@ provider "hyperv" {
   cacert_path     = ""
   cert_path       = ""
   key_path        = ""
-  script_path     = "C:/Temp/terraform_%RAND%.cmd"
   timeout         = "30s"
 }
 
@@ -48,7 +47,7 @@ resource "hyperv_machine_instance" "webserver" {
 
 ### Optional
 
-- `cacert_path` (String) The path to the ca certificates to use for HyperV api calls. Can also be sourced from the `HYPERV_CACERT_PATH` environment variable otherwise defaults to empty string.
+- `cacert_path` (String) The path to the ca certificates to use for HyperV api calls. Can also be sourced from the `HYPERV_CACERT_PATH` environment variable otherwise defaults to empty string. In cluster mode (`nodes`), a node without a `tls_fingerprints` pin is trusted if its certificate chains to this CA for its own name; the CA may also be given as PEM content in `HYPERV_CACERT_PEM`.
 - `cert_path` (String) The path to the certificate to use for authentication for HyperV api calls. Can also be sourced from the `HYPERV_CERT_PATH` environment variable otherwise defaults to empty string.
 - `host` (String) The host to run HyperV api calls against. It can also be sourced from the `HYPERV_HOST` environment variable otherwise defaults to `127.0.0.1`.
 - `https` (Boolean) Should https be used for HyperV api calls. It can also be sourced from `HYPERV_HTTPS` environment variable otherwise defaults to `true`.
@@ -60,7 +59,7 @@ resource "hyperv_machine_instance" "webserver" {
 - `key_path` (String) The path to the certificate private key to use for authentication for HyperV api calls. Can also be sourced from the `HYPERV_KEY_PATH` environment variable otherwise defaults to empty string.
 - `password` (String) The password associated with the username to use for HyperV api calls. It can also be sourced from the `HYPERV_PASSWORD` environment variable`.
 - `port` (Number) The port to run HyperV api calls against. It can also be sourced from the `HYPERV_PORT` environment variable otherwise defaults to `5986`.
-- `script_path` (String) The path used to copy scripts meant for remote execution for HyperV api calls. Can also be sourced from the `HYPERV_SCRIPT_PATH` environment variable otherwise defaults to `C:/Temp/terraform_%RAND%.cmd`.
+- `script_path` (String, Deprecated) Ignored. Upstream copied scripts to this path for remote execution; scripts now run inline.
 - `timeout` (String) The timeout to wait for the connection to become available for HyperV api calls. Should be provided as a string like 30s or 5m. Can also be sourced from the `HYPERV_TIMEOUT` environment variable otherwise defaults to `30s`.
 - `tls_server_name` (String) The TLS server name for the host used for HyperV api calls. It can also be sourced from the `HYPERV_TLS_SERVER_NAME` environment variable otherwise defaults to empty string.
 - `use_ntlm` (Boolean) Use NTLM for authentication for HyperV api calls. Can also be set via setting the `HYPERV_USE_NTLM` environment variable to `true` otherwise defaults to `true`.

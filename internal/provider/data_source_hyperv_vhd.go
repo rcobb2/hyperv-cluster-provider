@@ -6,7 +6,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/taliesins/terraform-provider-hyperv/api"
+	"github.com/rcobb2/hyperv-cluster-provider/api"
 )
 
 func dataSourceHyperVVhd() *schema.Resource {
@@ -121,7 +121,17 @@ func dataSourceHyperVVhd() *schema.Resource {
 			"exists": {
 				Type:        schema.TypeBool,
 				Computed:    true,
-				Description: "",
+				Description: "Whether a virtual hard disk exists at `path`.",
+			},
+			"size_bytes": {
+				Type:        schema.TypeInt,
+				Computed:    true,
+				Description: "Virtual (maximum) size of the disk in bytes, as reported by Get-VHD. 0 when the disk does not exist.",
+			},
+			"file_size_bytes": {
+				Type:        schema.TypeInt,
+				Computed:    true,
+				Description: "Size of the disk file on storage in bytes. 0 when the disk does not exist.",
 			},
 		},
 	}
@@ -146,20 +156,20 @@ func datasourceHyperVVhdRead(ctx context.Context, d *schema.ResourceData, meta i
 
 	log.Printf("[INFO][hyperv][read] retrieved vhd: %+v", vhd)
 
-	if err := d.Set("path", vhd.Path); err != nil {
+	// GetVhd returns an empty Vhd (no Path) when nothing exists at path. path
+	// stays as configured either way.
+	exists := vhd.Path != ""
+	if !exists {
+		log.Printf("[INFO][hyperv][read] no vhd at: %+v", path)
+	}
+	if err := d.Set("exists", exists); err != nil {
 		return diag.FromErr(err)
 	}
-
-	if vhd.Path != "" {
-		log.Printf("[INFO][hyperv][read] unable to retrieved vhd: %+v", path)
-		if err := d.Set("exists", false); err != nil {
-			return diag.FromErr(err)
-		}
-	} else {
-		log.Printf("[INFO][hyperv][read] retrieved vhd: %+v", path)
-		if err := d.Set("exists", true); err != nil {
-			return diag.FromErr(err)
-		}
+	if err := d.Set("size_bytes", int(vhd.Size)); err != nil {
+		return diag.FromErr(err)
+	}
+	if err := d.Set("file_size_bytes", int(vhd.FileSize)); err != nil {
+		return diag.FromErr(err)
 	}
 
 	d.SetId(path)

@@ -1,8 +1,8 @@
 package hyperv_winrm
 
 import (
-	"github.com/taliesins/terraform-provider-hyperv/api"
-	winrm_helper "github.com/taliesins/terraform-provider-hyperv/api/winrm-helper"
+	"github.com/rcobb2/hyperv-cluster-provider/api"
+	winrm_helper "github.com/rcobb2/hyperv-cluster-provider/api/winrm-helper"
 )
 
 func New(clientConfig *ClientConfig) (*api.Provider, error) {

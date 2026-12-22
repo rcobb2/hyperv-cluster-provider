@@ -1,40 +1,50 @@
-# Visit https://goreleaser.com for documentation on how to customize this
-# behavior.
+version: 2
+
+# Release layout expected by the iac CLI (and the Terraform registry):
+#   terraform-provider-hyperv_<version>_<os>_<arch>.zip  (binary inside: terraform-provider-hyperv_v<version>[.exe])
+#   terraform-provider-hyperv_<version>_SHA256SUMS
+#   terraform-provider-hyperv_<version>_manifest.json
+project_name: terraform-provider-hyperv
+
+before:
+  hooks:
+    - go mod tidy -diff
+
 builds:
-- env:
-    - CGO_ENABLED=0
-  mod_timestamp: '{{ .CommitTimestamp }}'
-  flags:
-    - -trimpath
-  ldflags:
-    - '-s -w -X main.version={{.Version}} -X main.commit={{.Commit}}'
-  goos:
-    - freebsd
-    - windows
-    - linux
-    - darwin
-  goarch:
-    - amd64
-    - arm64
-  binary: '{{ .ProjectName }}_{{ .Version }}'
+  - env:
+      - CGO_ENABLED=0
+    mod_timestamp: '{{ .CommitTimestamp }}'
+    flags:
+      - -trimpath
+    ldflags:
+      - '-s -w -X main.version={{.Version}} -X main.commit={{.Commit}}'
+    goos:
+      - windows
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    binary: '{{ .ProjectName }}_v{{ .Version }}'
+
 archives:
-- format: zip
-  name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+  - formats: [zip]
+    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+
 checksum:
   name_template: '{{ .ProjectName }}_{{ .Version }}_SHA256SUMS'
   algorithm: sha256
-signs:
-  - artifacts: checksum
-    args:
-      - "--batch"
-      - "--local-user"
-      - "{{ .Env.GPG_FINGERPRINT }}"
-      - "--output"
-      - "${signature}"
-      - "--detach-sign"
-      - "${artifact}"
+
+# GPG signing is optional and not configured here: when the release workflow
+# has a GPG key it appends .github/goreleaser-sign.yml (a `signs:` block) to
+# this file. Unsigned releases are fine for the iac CLI, which verifies zips
+# against SHA256SUMS; only the public registry requires a signature.
+
 release:
-  draft: false #To create a tag off a github release it must not be a draft, setting it to draft will result in another release
+  draft: false # a tag created from a GitHub release must not be a draft
+  extra_files:
+    - glob: terraform-registry-manifest.json
+      name_template: '{{ .ProjectName }}_{{ .Version }}_manifest.json'
+
 changelog:
-  skip: false
   sort: desc

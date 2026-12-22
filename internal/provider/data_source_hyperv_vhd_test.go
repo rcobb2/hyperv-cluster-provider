@@ -30,6 +30,10 @@ func TestHyperVDataSourceVhd(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr(
 						"data.hyperv_vhd.this", "path", path),
+					resource.TestCheckResourceAttr(
+						"data.hyperv_vhd.this", "exists", "true"),
+					resource.TestCheckResourceAttrSet(
+						"data.hyperv_vhd.this", "size_bytes"),
 				),
 			},
 		},

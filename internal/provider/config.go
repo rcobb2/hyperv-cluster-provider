@@ -5,17 +5,20 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/taliesins/terraform-provider-hyperv/api"
-	hyperv_winrm "github.com/taliesins/terraform-provider-hyperv/api/hyperv-winrm"
+	"github.com/rcobb2/hyperv-cluster-provider/api"
+	hyperv_winrm "github.com/rcobb2/hyperv-cluster-provider/api/hyperv-winrm"
+	"github.com/rcobb2/hyperv-cluster-provider/cluster"
+	"github.com/rcobb2/hyperv-cluster-provider/clusterclient"
 
 	"github.com/dylanmei/iso8601"
 	pool "github.com/jolestar/go-commons-pool/v2"
 	winrm "github.com/masterzen/winrm"
-	winrm_helper "github.com/taliesins/terraform-provider-hyperv/api/winrm-helper"
+	winrm_helper "github.com/rcobb2/hyperv-cluster-provider/api/winrm-helper"
 )
 
 type Config struct {
@@ -43,6 +46,78 @@ type Config struct {
 
 	ScriptPath string
 	Timeout    string
+
+	// Cluster mode (set when `nodes` is configured): Nodes are the seeds.
+	Nodes           []string
+	TLSFingerprints map[string]string
+	TimeoutSeconds  int
+}
+
+// ClusterMode reports whether the provider runs in cluster mode.
+func (c *Config) ClusterMode() bool { return len(c.Nodes) > 0 }
+
+var fingerprintRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// newClusterRunner builds the pinned WinRM transport; a variable so tests can
+// inject a fake.
+var newClusterRunner = func(cfg cluster.Config) clusterclient.NodeRunner {
+	return cluster.NewWinRMRunner(cfg)
+}
+
+// ClusterClient validates the cluster-mode configuration (no network) and
+// returns the routing client (inline executor, no script upload, no
+// elevation), which discovers the cluster through Nodes lazily on first use,
+// plus configuration warnings for the provider to surface. HTTPS is required.
+func (c *Config) ClusterClient(ctx context.Context) (api.Client, []string, error) {
+	if !c.HTTPS {
+		return nil, nil, fmt.Errorf("cluster mode (nodes) requires https = true")
+	}
+	if c.User == "" || c.Password == "" {
+		return nil, nil, fmt.Errorf("cluster mode requires credentials: set user and password (or HYPERV_USER/HYPERV_PASSWORD)")
+	}
+	// Pins and CA may come from the environment (HYPERV_TLS_FINGERPRINTS,
+	// HYPERV_CACERT_PEM / _PATH); cacert_path, already read, wins for the CA.
+	pins, ca, err := clusterclient.ResolveTrust(c.TLSFingerprints, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(c.CACert) > 0 {
+		if _, err := cluster.CertPool(c.CACert); err != nil {
+			return nil, nil, fmt.Errorf("cacert_path: %w", err)
+		}
+		ca = c.CACert
+	}
+	for node, pin := range pins {
+		if !fingerprintRE.MatchString(cluster.NormalizeFingerprint(pin)) {
+			return nil, nil, fmt.Errorf("tls_fingerprints[%q] is not a SHA-256 certificate fingerprint (64 hex digits, ':' allowed)", node)
+		}
+	}
+	var warnings []string
+	if c.ScriptPath != "" && c.ScriptPath != DefaultScriptPath {
+		warnings = append(warnings, "script_path is ignored in cluster mode: scripts run inline and are not uploaded")
+	}
+	for name, v := range map[string]string{
+		"kerberos_realm": c.KrbRealm, "cert_path": string(c.Cert),
+		"key_path": string(c.Key), "tls_server_name": c.TLSServerName,
+	} {
+		if v != "" {
+			warnings = append(warnings, name+" is ignored in cluster mode: connections use NTLM over HTTPS, trusted by tls_fingerprints pins or the cacert_path CA")
+		}
+	}
+	timeout := time.Duration(c.TimeoutSeconds) * time.Second
+	if c.TimeoutSeconds <= 0 {
+		timeout = 120 * time.Second
+	}
+	// Lazy: member discovery (WinRM) runs on the first operation that needs a
+	// host, so configure, plan -refresh=false and diffs stay offline. Its
+	// warnings are handed out by ClusterClient.TakeWarnings. The client is
+	// shared with the framework half of the muxed provider (same effective
+	// configuration, same instance).
+	cc := clusterclient.Shared(clusterclient.ConnConfig{
+		Seeds: c.Nodes, User: c.User, Password: c.Password, Port: c.Port,
+		Insecure: c.Insecure, Fingerprints: pins, CACertPEM: ca, Timeout: timeout,
+	}, newClusterRunner)
+	return cc, warnings, nil
 }
 
 // HypervWinRmClient() returns a new client for configuring hyperv.

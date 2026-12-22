@@ -12,7 +12,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 
-	"github.com/taliesins/terraform-provider-hyperv/api"
+	"github.com/rcobb2/hyperv-cluster-provider/api"
 )
 
 const (
@@ -32,6 +32,7 @@ func resourceHyperVMachineInstance() *schema.Resource {
 			Update: schema.DefaultTimeout(UpdateMachineInstanceTimeout),
 			Delete: schema.DefaultTimeout(DeleteMachineInstanceTimeout),
 		},
+		CustomizeDiff: machineInstanceCustomizeDiff,
 		CreateContext: resourceHyperVMachineInstanceCreate,
 		ReadContext:   resourceHyperVMachineInstanceRead,
 		UpdateContext: resourceHyperVMachineInstanceUpdate,
@@ -41,9 +42,12 @@ func resourceHyperVMachineInstance() *schema.Resource {
 		},
 		Schema: map[string]*schema.Schema{
 			"name": {
-				Type:        schema.TypeString,
-				Required:    true,
-				Description: "Specifies the name of the new virtual machine.",
+				Type:     schema.TypeString,
+				Required: true,
+				// Hyper-V VM names are case-insensitive; a case-only difference
+				// is not a rename (seen offline: App02 vs app02).
+				DiffSuppressFunc: func(_, o, n string, _ *schema.ResourceData) bool { return strings.EqualFold(o, n) },
+				Description:      "Specifies the name of the new virtual machine.",
 			},
 
 			"path": {
@@ -55,6 +59,14 @@ func resourceHyperVMachineInstance() *schema.Resource {
 					if newValue == "" {
 						return true
 					}
+					// Create-only: where an existing VM's files live is never
+					// changed by replacing the VM. Adopted VMs often sit
+					// elsewhere than the module computes (seen offline: dc03 at
+					// Volume3\DC03\DC03 vs config Volume1\dc03 planned a
+					// replacement once the module's ignore_changes was dropped).
+					if d.Id() != "" {
+						return true
+					}
 
 					// When specifying path on new-vm it will auto append machine name on the end
 					name := d.Get("name").(string)
@@ -64,11 +76,11 @@ func resourceHyperVMachineInstance() *schema.Resource {
 					}
 					computedPath += name
 
-					if strings.EqualFold(computedPath, oldValue) {
+					if api.PathsEqual(computedPath, oldValue) {
 						return true
 					}
 
-					if strings.EqualFold(oldValue, newValue) {
+					if api.PathsEqual(oldValue, newValue) {
 						return true
 					}
 
@@ -80,10 +92,14 @@ func resourceHyperVMachineInstance() *schema.Resource {
 			"generation": {
 				Type:             schema.TypeInt,
 				Optional:         true,
-				Default:          2,
+				Computed:         true,
 				ValidateDiagFunc: IntInSlice([]int{1, 2}),
 				ForceNew:         true,
-				Description:      "Specifies the generation, as an integer, for the virtual machine. Valid values to use are `1`, `2`.",
+				// Create-only: a VM's generation can't change, and a mismatch
+				// against an existing VM must never plan a replacement (seen
+				// offline: adopted app03 is Gen 1, its config says 2).
+				DiffSuppressFunc: createOnly,
+				Description:      "Specifies the generation, as an integer, for the virtual machine. Valid values to use are `1`, `2`. When unset, new VMs are created as generation 2 and existing/imported VMs keep whatever generation Hyper-V reports (so an unset value never forces replacement).",
 			},
 
 			"automatic_critical_error_action": {
@@ -106,6 +122,10 @@ func resourceHyperVMachineInstance() *schema.Resource {
 				Optional:         true,
 				Default:          api.StartAction_name[api.StartAction_StartIfRunning],
 				ValidateDiagFunc: StringKeyInMap(api.StartAction_value, true),
+				// Add-ClusterVirtualMachineRole sets it to Nothing (the cluster
+				// starts clustered VMs). Unset in config on an existing VM: keep
+				// what Hyper-V reports rather than fighting the cluster.
+				DiffSuppressFunc: suppressWhenOmitted("automatic_start_action"),
 				Description:      "Specifies the action the virtual machine is to take upon start. Valid values to use are `Nothing`, `StartIfRunning`, `Start`.",
 			},
 
@@ -193,8 +213,8 @@ func resourceHyperVMachineInstance() *schema.Resource {
 			"notes": {
 				Type:        schema.TypeString,
 				Optional:    true,
-				Default:     "",
-				Description: "Specifies a note to be associated with the machine to be created.",
+				Computed:    true,
+				Description: "Specifies a note to be associated with the machine to be created. When unset, whatever note Hyper-V holds is kept.",
 			},
 
 			"processor_count": {
@@ -205,17 +225,19 @@ func resourceHyperVMachineInstance() *schema.Resource {
 			},
 
 			"smart_paging_file_path": {
-				Type:        schema.TypeString,
-				Optional:    true,
-				Default:     `C:\ProgramData\Microsoft\Windows\Hyper-V`,
-				Description: "Specifies the folder in which the Smart Paging file is to be stored.",
+				Type:             schema.TypeString,
+				Optional:         true,
+				Default:          `C:\ProgramData\Microsoft\Windows\Hyper-V`,
+				DiffSuppressFunc: createOnlyPath,
+				Description:      "Specifies the folder in which the Smart Paging file is to be stored. Compared ignoring case and trailing slashes.",
 			},
 
 			"snapshot_file_location": {
-				Type:        schema.TypeString,
-				Optional:    true,
-				Default:     `C:\ProgramData\Microsoft\Windows\Hyper-V`,
-				Description: "Specifies the folder in which the virtual machine is to store its snapshot files.",
+				Type:             schema.TypeString,
+				Optional:         true,
+				Default:          `C:\ProgramData\Microsoft\Windows\Hyper-V`,
+				DiffSuppressFunc: createOnlyPath,
+				Description:      "Specifies the folder in which the virtual machine is to store its snapshot files. Compared ignoring case and trailing slashes.",
 			},
 
 			"static_memory": {
@@ -227,20 +249,68 @@ func resourceHyperVMachineInstance() *schema.Resource {
 			},
 
 			"integration_services": {
-				Type:             schema.TypeMap,
-				Optional:         true,
-				DefaultFunc:      api.DefaultVmIntegrationServices,
-				DiffSuppressFunc: api.DiffSuppressVmIntegrationServices,
-				Elem:             schema.TypeBool,
-				Description:      "",
+				Type:        schema.TypeMap,
+				Optional:    true,
+				DefaultFunc: api.DefaultVmIntegrationServices,
+				DiffSuppressFunc: func(k, o, n string, d *schema.ResourceData) bool {
+					return suppressWhenOmitted("integration_services")(k, o, n, d) || api.DiffSuppressVmIntegrationServices(k, o, n, d)
+				},
+				Elem:        schema.TypeBool,
+				Description: "",
 			},
 
 			"state": {
 				Type:             schema.TypeString,
 				Optional:         true,
-				Default:          api.VmState_name[api.VmState_Running],
+				Computed:         true,
 				ValidateDiagFunc: StringKeyInMap(api.VmState_SettableValue, true),
-				Description:      "Valid values to use are `Running`, `Off`. Specifies if the machine instance will be running or off.",
+				Description:      "Valid values to use are `Running`, `Off`. Specifies if the machine instance will be running or off. In single-host mode, unset means `Running`, as before. In cluster mode, unset means the VM is created Off and its power state is never managed afterwards (use `hyperv_vm_power`); the attribute then reports the current state.",
+			},
+
+			"preferred_owners": {
+				Type:             schema.TypeList,
+				Optional:         true,
+				Elem:             &schema.Schema{Type: schema.TypeString},
+				DiffSuppressFunc: diffSuppressOwners,
+				Description:      "Cluster mode only. Ordered short names of the cluster nodes that are preferred owners of the VM's cluster role (compared case-insensitively; the cluster reports upper case). Also decides where a new VM is created: the first one that is Up, reachable and not hosting an `avoid_hosts_of` VM. An empty list clears the preferred owners; when unset they are not managed.",
+			},
+
+			"host": {
+				Type:        schema.TypeString,
+				Computed:    true,
+				Description: "Cluster mode only. Short name of the node currently hosting the VM. Informational: it moves with live migration and never causes a diff.",
+			},
+
+			"avoid_hosts_of": {
+				Type:     schema.TypeList,
+				Optional: true,
+				Elem:     &schema.Schema{Type: schema.TypeString},
+				DiffSuppressFunc: func(_, _, _ string, d *schema.ResourceData) bool {
+					return d.Id() != "" // only used when the VM is created
+				},
+				Description: "Cluster mode only. Names of VMs (anti-affinity peers) whose current hosts must not be chosen as the creation host. Used only when the VM is created; later changes are ignored.",
+			},
+
+			"clustered": {
+				Type:        schema.TypeBool,
+				Optional:    true,
+				Computed:    true,
+				Description: "Cluster mode only. Whether the VM is registered as a cluster role. Unset behaves as `true`: the role is added when the VM is created and re-added (an update is planned) if it is missing. `false` does not register the VM, and removes an existing role.",
+			},
+
+			"cluster_priority": {
+				Type:             schema.TypeString,
+				Optional:         true,
+				Computed:         true,
+				ValidateDiagFunc: StringKeyInMap(map[string]int{"high": 0, "medium": 0, "low": 0, "noautostart": 0}, true),
+				DiffSuppressFunc: func(_, old, new string, _ *schema.ResourceData) bool { return strings.EqualFold(old, new) },
+				Description:      "Cluster mode only. Failover priority of the cluster role: `High` (3000), `Medium` (2000), `Low` (1000) or `NoAutoStart` (0). When unset it is not managed.",
+			},
+
+			"mac_address": {
+				Type:        schema.TypeString,
+				Computed:    true,
+				Description: "Cluster mode only. MAC address of the primary network adaptor (index 0) as XX:XX:XX:XX:XX:XX; empty for a dynamic adaptor whose VM has never started.",
 			},
 
 			"wait_for_state_timeout": {
@@ -272,9 +342,10 @@ func resourceHyperVMachineInstance() *schema.Resource {
 			},
 
 			"vm_processor": {
-				Type:     schema.TypeList,
-				Optional: true,
-				MaxItems: 1,
+				Type:             schema.TypeList,
+				Optional:         true,
+				DiffSuppressFunc: suppressWhenOmitted("vm_processor"),
+				MaxItems:         1,
 				//DefaultFunc: api.DefaultVmProcessors,
 				Elem: &schema.Resource{
 					Schema: map[string]*schema.Schema{
@@ -295,7 +366,7 @@ func resourceHyperVMachineInstance() *schema.Resource {
 						"hw_thread_count_per_core": {
 							Type:        schema.TypeInt,
 							Optional:    true,
-							Default:     0,
+							Computed:    true,
 							Description: "Specifies the number of virtual SMT threads exposed to the virtual machine. Setting this value to 0 indicates the virtual machine will inherit the host's number of threads per core. This setting may not exceed the host's number of threads per core. Note: Windows Server 2016 does not support setting HwThreadCountPerCore to 0. For more details, see Configuring VM SMT settings using PowerShell.",
 						},
 
@@ -310,7 +381,7 @@ func resourceHyperVMachineInstance() *schema.Resource {
 						"reserve": {
 							Type:             schema.TypeInt,
 							Optional:         true,
-							Default:          0,
+							Computed:         true,
 							ValidateDiagFunc: ValueOrIntBetween(0, 0, 100),
 							Description:      "Specifies the percentage of processor resources to be reserved for this virtual machine. Allowed values range from 0 to 100.",
 						},
@@ -326,7 +397,7 @@ func resourceHyperVMachineInstance() *schema.Resource {
 						"maximum_count_per_numa_node": {
 							Type:             schema.TypeInt,
 							Optional:         true,
-							Default:          0, // Dynamic value
+							Computed:         true,
 							DiffSuppressFunc: api.DiffSuppressVmProcessorMaximumCountPerNumaNode,
 							Description:      "Specifies the maximum number of processors per NUMA node to be configured for the virtual machine.",
 						},
@@ -334,7 +405,7 @@ func resourceHyperVMachineInstance() *schema.Resource {
 						"maximum_count_per_numa_socket": {
 							Type:             schema.TypeInt,
 							Optional:         true,
-							Default:          0, // Dynamic value
+							Computed:         true,
 							DiffSuppressFunc: api.DiffSuppressVmProcessorMaximumCountPerNumaSocket,
 							Description:      "Specifies the maximum number of sockets per NUMA node to be configured for the virtual machine.",
 						},
@@ -344,6 +415,14 @@ func resourceHyperVMachineInstance() *schema.Resource {
 							Optional:    true,
 							Default:     false,
 							Description: "Specifies whether to enable host resource protection on the virtual machine. When enabled, the host will enforce limits on some aspects of the virtual machine's activity, preventing excessive consumption of host compute resources. VM activities controlled by this setting include the VMbus pipe messages associated with a subset of the VM's virtual devices, and intercepts generated by the VM. The virtual devices affected include the video, keyboard, mouse, and dynamic memory VDEVs.",
+						},
+
+						"compatibility_mode": {
+							Type:             schema.TypeString,
+							Optional:         true,
+							Computed:         true,
+							ValidateDiagFunc: StringKeyInMap(map[string]int{"commonclusterfeatureset": 0, "minimumfeatureset": 0}, true),
+							Description:      "Cluster mode only. Processor compatibility for live migration between hosts with different CPUs (Windows Server 2025): `CommonClusterFeatureSet` or `MinimumFeatureSet`. Changing it needs the VM to be Off. When unset it is not managed.",
 						},
 
 						"expose_virtualization_extensions": {
@@ -383,22 +462,41 @@ func resourceHyperVMachineInstance() *schema.Resource {
 						"is_legacy": {
 							Type:        schema.TypeBool,
 							Optional:    true,
-							Default:     false,
+							Computed:    true,
 							ForceNew:    true,
 							Description: "Specifies whether the virtual network adapter is the legacy type.",
 						},
 						"dynamic_mac_address": {
-							Type:        schema.TypeBool,
-							Optional:    true,
-							Default:     true,
+							Type:     schema.TypeBool,
+							Optional: true,
+							Default:  true,
+							DiffSuppressFunc: func(key, old, new string, d *schema.ResourceData) bool {
+								return existingNIC(key, d) || diffSuppressDynamicWithMacType(key, d) || api.DiffSuppressVmDynamicMacAddress(key, old, new, d)
+							},
 							Description: "Assigns a dynamically generated MAC address to the virtual network adapter.",
 						},
 						"static_mac_address": {
+							Type:       schema.TypeString,
+							Optional:   true,
+							Default:    "",
+							Deprecated: "use mac_type (cluster mode); a MAC is then allocated from the creation host's pool and reported in mac_address",
+							DiffSuppressFunc: func(key, old, new string, d *schema.ResourceData) bool {
+								return existingNIC(key, d) || api.DiffSuppressVmStaticMacAddress(key, old, new, d)
+							},
+							Description: "Assigns a specific a MAC addresss to the virtual network adapter. Deprecated: use `mac_type`. Conflicts with `mac_type`.",
+						},
+						"mac_type": {
 							Type:             schema.TypeString,
 							Optional:         true,
-							Default:          "",
-							DiffSuppressFunc: api.DiffSuppressVmStaticMacAddress,
-							Description:      "Assigns a specific a MAC addresss to the virtual network adapter.",
+							Computed:         true,
+							ValidateDiagFunc: StringKeyInMap(map[string]int{"static": 0, "dynamic": 0}, true),
+							DiffSuppressFunc: diffSuppressMacType,
+							Description:      "Cluster mode only. `static`: a free MAC is allocated from the creation host's MAC pool (checked against the NICs on every cluster member) when the adaptor is created, and never changes afterwards. `dynamic`: Hyper-V assigns the MAC (it may be empty before the first start and can change after a restart on another host). Switching an existing adaptor between the two is an in-place update; dynamic to static allocates from the VM's current host. Conflicts with `static_mac_address`.",
+						},
+						"mac_address": {
+							Type:        schema.TypeString,
+							Computed:    true,
+							Description: "Cluster mode only. The adaptor's current MAC as XX:XX:XX:XX:XX:XX; empty for a dynamic MAC that has not been assigned yet.",
 						},
 						"mac_address_spoofing": {
 							Type:             schema.TypeString,
@@ -452,14 +550,14 @@ func resourceHyperVMachineInstance() *schema.Resource {
 						"iov_interrupt_moderation": {
 							Type:             schema.TypeString,
 							Optional:         true,
-							Default:          api.IovInterruptModerationValue_name[api.IovInterruptModerationValue_Off],
+							Computed:         true,
 							ValidateDiagFunc: StringKeyInMap(api.IovInterruptModerationValue_value, true),
 							Description:      "Specifies the interrupt moderation value for a single-root I/O virtualization (SR-IOV) virtual function assigned to a virtual network adapter. If Default is chosen, the value is determined by the physical network adapter vendor's setting. If Adaptive is chosen, the interrupt moderation rate will be based on the runtime traffic pattern. Valid values to use are `Default`, `Adaptive`, `Off`, `Low `, `Medium`, `High`.",
 						},
 						"iov_weight": {
 							Type:             schema.TypeInt,
 							Optional:         true,
-							Default:          100,
+							Computed:         true,
 							ValidateDiagFunc: IntBetween(0, 100),
 							Description:      "Specifies whether single-root I/O virtualization (SR-IOV) is to be enabled on this virtual network adapter. The relative weight sets the affinity of the virtual network adapter to the assigned SR-IOV virtual function. Specify 0 to disable SR-IOV on the virtual network adapter. Valid values to use are between `0` to `100`.",
 						},
@@ -489,17 +587,23 @@ func resourceHyperVMachineInstance() *schema.Resource {
 							Description:      "Specifies the minimum bandwidth, in terms of relative weight, for the virtual network adapter. The weight describes how much bandwidth to provide to the virtual network adapter relative to other virtual network adapters connected to the same virtual switch. Specify 0 to disable the feature. Valid values to use are between `0` to `100`.",
 						},
 						"mandatory_feature_id": {
-							Type:        schema.TypeSet,
-							Optional:    true,
+							Type:     schema.TypeSet,
+							Optional: true,
+							Computed: true,
+							// absent in state vs [] in config is no change
+							DiffSuppressFunc: func(k, o, n string, _ *schema.ResourceData) bool {
+								return strings.HasSuffix(k, ".#") && (o == "" || o == "0") && (n == "" || n == "0")
+							},
 							Elem:        &schema.Schema{Type: schema.TypeString},
 							Set:         schema.HashString,
 							Description: "Specifies the unique identifiers of the virtual switch extension features that are required for this virtual network adapter to operate.",
 						},
 						"resource_pool_name": {
-							Type:        schema.TypeString,
-							Optional:    true,
-							Default:     "",
-							Description: "Specifies the name of the resource pool.",
+							Type:             schema.TypeString,
+							Optional:         true,
+							Computed:         true,
+							DiffSuppressFunc: api.DiffSuppressVmResourcePoolName,
+							Description:      "Specifies the name of the resource pool.",
 						},
 						"test_replica_pool_name": {
 							Type:        schema.TypeString,
@@ -523,7 +627,7 @@ func resourceHyperVMachineInstance() *schema.Resource {
 						"allow_teaming": {
 							Type:             schema.TypeString,
 							Optional:         true,
-							Default:          api.OnOffState_name[api.OnOffState_On],
+							Computed:         true,
 							ValidateDiagFunc: StringKeyInMap(api.OnOffState_value, true),
 							Description:      "Specifies whether the virtual network adapter can be teamed with other network adapters connected to the same virtual switch. Valid values to use are `On`, `Off`.",
 						},
@@ -568,13 +672,13 @@ func resourceHyperVMachineInstance() *schema.Resource {
 						"packet_direct_moderation_count": {
 							Type:        schema.TypeInt,
 							Optional:    true,
-							Default:     0,
+							Computed:    true,
 							Description: "Specifies the number of packets to wait for before signaling an interrupt.",
 						},
 						"packet_direct_moderation_interval": {
 							Type:        schema.TypeInt,
 							Optional:    true,
-							Default:     0,
+							Computed:    true,
 							Description: "Specifies the amount of time, in milliseconds, to wait before signaling an interrupt after a packet arrives.",
 						},
 						"vrss_enabled": {
@@ -586,7 +690,7 @@ func resourceHyperVMachineInstance() *schema.Resource {
 						"vmmq_enabled": {
 							Type:        schema.TypeBool,
 							Optional:    true,
-							Default:     false,
+							Computed:    true,
 							Description: "Should Virtual Machine Multi-Queue be enabled. With set to true multiple queues are allocated to a single VM with each queue affinitized to a core in the VM.",
 						},
 						"vmmq_queue_pairs": {
@@ -611,7 +715,7 @@ func resourceHyperVMachineInstance() *schema.Resource {
 							Type:        schema.TypeBool,
 							Optional:    true,
 							Default:     true,
-							Description: "Wait for the network card to be assigned an ip address.",
+							Description: "Wait for the network card to be assigned an ip address, at the end of create and update only; read (refresh, plan, data source) never waits and takes a single snapshot.",
 						},
 						"ip_addresses": {
 							Type:        schema.TypeList,
@@ -734,9 +838,10 @@ func resourceHyperVMachineInstance() *schema.Resource {
 			},
 
 			"vm_firmware": {
-				Type:     schema.TypeList,
-				Optional: true,
-				MaxItems: 1,
+				Type:             schema.TypeList,
+				Optional:         true,
+				DiffSuppressFunc: suppressWhenOmitted("vm_firmware"),
+				MaxItems:         1,
 				//DefaultFunc: api.DefaultVmFirmwares,
 				Elem: &schema.Resource{
 					Schema: map[string]*schema.Schema{
@@ -954,6 +1059,11 @@ func resourceHyperVMachineInstanceCreate(ctx context.Context, d *schema.Resource
 
 	path := (d.Get("path")).(string)
 	generation := (d.Get("generation")).(int)
+	if generation == 0 {
+		// generation is Optional+Computed: unset on a new VM means the
+		// provider's long-standing default of generation 2.
+		generation = 2
+	}
 	automaticCriticalErrorAction := api.ToCriticalErrorAction((d.Get("automatic_critical_error_action")).(string))
 	automaticCriticalErrorActionTimeout := int32((d.Get("automatic_critical_error_action_timeout")).(int))
 	automaticStartAction := api.ToStartAction((d.Get("automatic_start_action")).(string))
@@ -973,7 +1083,13 @@ func resourceHyperVMachineInstanceCreate(ctx context.Context, d *schema.Resource
 	smartPagingFilePath := (d.Get("smart_paging_file_path")).(string)
 	snapshotFileLocation := (d.Get("snapshot_file_location")).(string)
 	staticMemory := (d.Get("static_memory")).(bool)
-	state := api.ToVmState((d.Get("state")).(string))
+	ext, clusterMode := clusterExt(meta)
+	stateName := (d.Get("state")).(string)
+	if !clusterMode && stateName == "" {
+		stateName = api.VmState_name[api.VmState_Running] // single-host: unset means Running, as before
+	}
+	manageState := stateName != "" && (!clusterMode || stateConfigured(d))
+	state := api.ToVmState(stateName)
 
 	if dynamicMemory && staticMemory {
 		return diag.Errorf("[ERROR][hyperv][create] Dynamic and static can't be both selected at the same time")
@@ -1021,14 +1137,45 @@ func resourceHyperVMachineInstanceCreate(ctx context.Context, d *schema.Resource
 		return diag.FromErr(err)
 	}
 
+	var allocatedMacs []string
+	if clusterMode {
+		// Choose the creation host (preferred_owners, avoid_hosts_of), then
+		// allocate static MACs from that host's pool.
+		host, err := ext.PlanCreation(ctx, name, upperAll(stringList(d.Get("preferred_owners"))), stringList(d.Get("avoid_hosts_of")))
+		if err != nil {
+			return diag.FromErr(err)
+		}
+		allocatedMacs, err = applyMacTypes(ctx, d, ext, name, host, networkAdapters)
+		if err != nil {
+			for _, m := range allocatedMacs {
+				ext.ReleaseMAC(m)
+			}
+			return diag.FromErr(err)
+		}
+	}
+
 	err = client.CreateVm(ctx, name, path, generation, automaticCriticalErrorAction, automaticCriticalErrorActionTimeout, automaticStartAction, automaticStartDelay, automaticStopAction, checkpointType, dynamicMemory, guestControlledCacheTypes, highMemoryMappedIoSpace, lockOnDisconnect, lowMemoryMappedIoSpace, memoryMaximumBytes, memoryMinimumBytes, memoryStartupBytes, notes, processorCount, smartPagingFilePath, snapshotFileLocation, staticMemory)
 	if err != nil {
 		return diag.FromErr(err)
 	}
 
+	// The VM exists from here on: record it so a failure in any later step
+	// leaves it tainted (replaced next apply) instead of orphaned outside
+	// state. Upstream set the ID only at the very end; seen live, a failed
+	// Set-VMProcessor on hv-node03 left afftest-p02 untracked on the cluster.
+	d.SetId(name)
+
 	err = client.CreateOrUpdateVmProcessors(ctx, name, vmProcessors)
 	if err != nil {
 		return diag.FromErr(err)
+	}
+
+	if clusterMode {
+		if mode := processorMode(d); mode != "" {
+			if err := ext.SetProcessorMode(ctx, name, mode); err != nil {
+				return diag.FromErr(err)
+			}
+		}
 	}
 
 	err = client.CreateOrUpdateVmNetworkAdapters(ctx, name, networkAdapters)
@@ -1058,15 +1205,51 @@ func resourceHyperVMachineInstanceCreate(ctx context.Context, d *schema.Resource
 		}
 	}
 
-	err = client.UpdateVmStatus(ctx, name, waitForStateTimeout, waitForStatePollPeriod, state)
-	if err != nil {
-		return diag.FromErr(err)
+	if clusterMode {
+		// The VM exists now: register the cluster role (before any power-on)
+		// and apply preferred owners / priority.
+		d.SetId(name)
+		if err := applyClusterGroup(ctx, d, ext, name, true); err != nil {
+			return diag.FromErr(err)
+		}
+	}
+
+	if manageState {
+		err = client.UpdateVmStatus(ctx, name, waitForStateTimeout, waitForStatePollPeriod, state)
+		if err != nil {
+			return diag.FromErr(err)
+		}
 	}
 
 	d.SetId(name)
 	log.Printf("[INFO][hyperv][create] created hyperv machine: %#v", d)
 
+	if diags := waitForIpsAfterApply(ctx, d, client); diags.HasError() {
+		return diags
+	}
+
 	return resourceHyperVMachineInstanceRead(ctx, d, meta)
+}
+
+// waitForIpsAfterApply waits for the IP addresses of the network_adaptors that
+// set wait_for_ips. It runs only at the end of Create and Update; Read never
+// waits (a snapshot only), so a running VM without an IP cannot block a plan.
+func waitForIpsAfterApply(ctx context.Context, d *schema.ResourceData, client api.Client) diag.Diagnostics {
+	entries, timeout, pollPeriod, err := api.ExpandVmNetworkAdapterWaitForIps(d)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+	wait := false
+	for _, e := range entries {
+		wait = wait || e.WaitForIps
+	}
+	if !wait {
+		return nil
+	}
+	if err := client.WaitForVmNetworkAdaptersIps(ctx, d.Get("name").(string), timeout, pollPeriod, entries); err != nil {
+		return diag.FromErr(err)
+	}
+	return nil
 }
 
 func resourceHyperVMachineInstanceRead(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
@@ -1122,12 +1305,11 @@ func resourceHyperVMachineInstanceRead(ctx context.Context, d *schema.ResourceDa
 		return diag.FromErr(err)
 	}
 
-	networkAdaptersWaitForIps, waitForIpsTimeout, waitForIpsPollPeriod, err := api.ExpandVmNetworkAdapterWaitForIps(d)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	err = client.WaitForVmNetworkAdaptersIps(ctx, name, waitForIpsTimeout, waitForIpsPollPeriod, networkAdaptersWaitForIps)
+	// Read never waits for IP addresses (a running VM that reports none would
+	// block every plan/refresh until the timeout): one snapshot. The
+	// wait_for_ips flags are only carried over from config/state; the wait
+	// itself happens at the end of Create and Update.
+	networkAdaptersWaitForIps, _, _, err := api.ExpandVmNetworkAdapterWaitForIps(d)
 	if err != nil {
 		return diag.FromErr(err)
 	}
@@ -1152,7 +1334,18 @@ func resourceHyperVMachineInstanceRead(ctx context.Context, d *schema.ResourceDa
 		return diag.Errorf("[ERROR][hyperv][read] Either dynamic or static must be selected")
 	}
 
+	ext, clusterMode := clusterExt(meta)
+
 	flattenedVmProcessors := api.FlattenVmProcessors(&vmProcessors)
+	if clusterMode && len(flattenedVmProcessors) > 0 {
+		mode, err := ext.ReadProcessorMode(ctx, name)
+		if err != nil {
+			return diag.FromErr(err)
+		}
+		if m, ok := flattenedVmProcessors[0].(map[string]interface{}); ok {
+			m["compatibility_mode"] = mode
+		}
+	}
 	if err := d.Set("vm_processor", flattenedVmProcessors); err != nil {
 		return diag.Errorf("[DEBUG] Error setting vm_processor error: %v", err)
 	}
@@ -1179,6 +1372,10 @@ func resourceHyperVMachineInstanceRead(ctx context.Context, d *schema.ResourceDa
 	log.Printf("[INFO][hyperv][read] flattenedHardDiskDrives: %v", flattenedHardDiskDrives)
 
 	flattenedNetworkAdapters := api.FlattenNetworkAdapters(&networkAdapters)
+	primaryMac := ""
+	if clusterMode {
+		primaryMac = flattenClusterNics(flattenedNetworkAdapters, networkAdapters)
+	}
 	if err := d.Set("network_adaptors", flattenedNetworkAdapters); err != nil {
 		return diag.Errorf("[DEBUG] Error setting network_adaptors error: %v", err)
 	}
@@ -1267,6 +1464,15 @@ func resourceHyperVMachineInstanceRead(ctx context.Context, d *schema.ResourceDa
 		return diag.FromErr(err)
 	}
 
+	if clusterMode {
+		if err := d.Set("mac_address", primaryMac); err != nil {
+			return diag.FromErr(err)
+		}
+		if err := readClusterAttrs(ctx, d, ext, name); err != nil {
+			return diag.FromErr(err)
+		}
+	}
+
 	log.Printf("[INFO][hyperv][read] read hyperv machine: %#v", d)
 
 	return nil
@@ -1277,6 +1483,7 @@ func resourceHyperVMachineInstanceUpdate(ctx context.Context, d *schema.Resource
 	client := meta.(api.Client)
 
 	name := d.Id()
+	ext, clusterMode := clusterExt(meta)
 
 	generation := (d.Get("generation")).(int)
 
@@ -1306,7 +1513,17 @@ func resourceHyperVMachineInstanceUpdate(ctx context.Context, d *schema.Resource
 		d.HasChange("dvd_drives") ||
 		d.HasChange("hard_disk_drives")
 
+	// Cluster mode with `state` unset: power is not managed, so a VM that had
+	// to be stopped for a change is put back the way it was.
+	restoreRunning := false
 	if hasChangesThatRequireVmToBeOff {
+		if clusterMode && !stateConfigured(d) {
+			st, err := client.GetVmStatus(ctx, name)
+			if err != nil {
+				return diag.FromErr(err)
+			}
+			restoreRunning = st.State == api.VmState_Running
+		}
 		err := turnOffVmIfOn(ctx, d, client, name)
 		if err != nil {
 			return diag.FromErr(err)
@@ -1376,6 +1593,16 @@ func resourceHyperVMachineInstanceUpdate(ctx context.Context, d *schema.Resource
 		if err != nil {
 			return diag.FromErr(err)
 		}
+
+		// Set-VMProcessor above resets the legacy compatibility flags, so the
+		// mode is applied after it, whenever the processor block changed.
+		if clusterMode {
+			if mode := processorMode(d); mode != "" {
+				if err := ext.SetProcessorMode(ctx, name, mode); err != nil {
+					return diag.FromErr(err)
+				}
+			}
+		}
 	}
 
 	if d.HasChange("integration_services") {
@@ -1396,6 +1623,24 @@ func resourceHyperVMachineInstanceUpdate(ctx context.Context, d *schema.Resource
 		networkAdapters, err := api.ExpandNetworkAdapters(d)
 		if err != nil {
 			return diag.FromErr(err)
+		}
+
+		if clusterMode {
+			// dynamic -> static allocates from the pool of the host the VM is on now.
+			host, found, err := ext.HostOf(ctx, name)
+			if err != nil {
+				return diag.FromErr(err)
+			}
+			if !found {
+				return diag.Errorf("VM %s not found on any cluster node", name)
+			}
+			allocated, err := applyMacTypes(ctx, d, ext, name, host, networkAdapters)
+			if err != nil {
+				for _, m := range allocated {
+					ext.ReleaseMAC(m)
+				}
+				return diag.FromErr(err)
+			}
 		}
 
 		err = client.CreateOrUpdateVmNetworkAdapters(ctx, name, networkAdapters)
@@ -1440,7 +1685,23 @@ func resourceHyperVMachineInstanceUpdate(ctx context.Context, d *schema.Resource
 		}
 	}
 
-	if hasChangesThatRequireVmToBeOff || d.HasChange("state") {
+	if clusterMode {
+		if err := applyClusterGroup(ctx, d, ext, name, false); err != nil {
+			return diag.FromErr(err)
+		}
+	}
+
+	if clusterMode && !stateConfigured(d) {
+		if restoreRunning {
+			waitForStateTimeout, waitForStatePollPeriod, err := api.ExpandVmStateWaitForState(d)
+			if err != nil {
+				return diag.FromErr(err)
+			}
+			if err := client.UpdateVmStatus(ctx, name, waitForStateTimeout, waitForStatePollPeriod, api.VmState_Running); err != nil {
+				return diag.FromErr(err)
+			}
+		}
+	} else if hasChangesThatRequireVmToBeOff || d.HasChange("state") {
 		waitForStateTimeout, waitForStatePollPeriod, err := api.ExpandVmStateWaitForState(d)
 		if err != nil {
 			return diag.FromErr(err)
@@ -1455,13 +1716,15 @@ func resourceHyperVMachineInstanceUpdate(ctx context.Context, d *schema.Resource
 
 	log.Printf("[INFO][hyperv][update] updated hyperv machine: %#v", d)
 
+	if diags := waitForIpsAfterApply(ctx, d, client); diags.HasError() {
+		return diags
+	}
+
 	return resourceHyperVMachineInstanceRead(ctx, d, meta)
 }
 
 func resourceHyperVMachineInstanceDelete(ctx context.Context, d *schema.ResourceData, meta interface{}) diag.Diagnostics {
 	log.Printf("[INFO][hyperv][delete] deleting hyperv machine: %#v", d)
-
-	client := meta.(api.Client)
 
 	name := d.Id()
 
@@ -1470,14 +1733,7 @@ func resourceHyperVMachineInstanceDelete(ctx context.Context, d *schema.Resource
 		return diag.FromErr(err)
 	}
 
-	state := api.VmState_Off
-	err = client.UpdateVmStatus(ctx, name, waitForStateTimeout, waitForStatePollPeriod, state)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	err = client.DeleteVm(ctx, name)
-	if err != nil {
+	if err := safeDeleteVm(ctx, meta, name, waitForStateTimeout, waitForStatePollPeriod); err != nil {
 		return diag.FromErr(err)
 	}
 

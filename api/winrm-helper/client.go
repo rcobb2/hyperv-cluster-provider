@@ -11,7 +11,7 @@ import (
 
 	pool "github.com/jolestar/go-commons-pool/v2"
 	"github.com/masterzen/winrm"
-	"github.com/taliesins/terraform-provider-hyperv/powershell"
+	"github.com/rcobb2/hyperv-cluster-provider/powershell"
 )
 
 func New(clientConfig *ClientConfig) (*Provider, error) {
@@ -25,6 +25,17 @@ type ClientConfig struct {
 	ElevatedUser     string
 	ElevatedPassword string
 	Vars             string
+
+	// Executor runs rendered scripts. nil means the legacy upload-and-run
+	// path over WinRmClientPool (single-host mode).
+	Executor Executor
+}
+
+func (c *ClientConfig) executor() Executor {
+	if c.Executor != nil {
+		return c.Executor
+	}
+	return legacyExecutor{c}
 }
 
 func (c *ClientConfig) RunFireAndForgetScript(ctx context.Context, script *template.Template, args interface{}) error {
@@ -37,27 +48,11 @@ func (c *ClientConfig) RunFireAndForgetScript(ctx context.Context, script *templ
 
 	command := scriptRendered.String()
 
-	winrmClient, err := c.WinRmClientPool.BorrowObject(ctx)
-
-	if err != nil {
-		return err
-	}
-
 	log.Printf("[DEBUG] Running fire and forget script:\n%s\n", command)
 
-	_, _, _, err = powershell.RunPowershell(winrmClient.(*winrm.Client), c.ElevatedUser, c.ElevatedPassword, c.Vars, command)
+	_, _, _, err = c.executor().Execute(ctx, command)
 
-	err2 := c.WinRmClientPool.ReturnObject(ctx, winrmClient)
-
-	if err != nil {
-		return err
-	}
-
-	if err2 != nil {
-		return err2
-	}
-
-	return nil
+	return err
 }
 
 func (c *ClientConfig) RunScriptWithResult(ctx context.Context, script *template.Template, args interface{}, result interface{}) (err error) {
@@ -70,24 +65,12 @@ func (c *ClientConfig) RunScriptWithResult(ctx context.Context, script *template
 
 	command := scriptRendered.String()
 
-	winrmClient, err := c.WinRmClientPool.BorrowObject(ctx)
-
-	if err != nil {
-		return err
-	}
-
 	log.Printf("[DEBUG] Running script with result:\n%s\n", command)
 
-	exitStatus, stdout, stderr, err := powershell.RunPowershell(winrmClient.(*winrm.Client), c.ElevatedUser, c.ElevatedPassword, c.Vars, command)
-
-	err2 := c.WinRmClientPool.ReturnObject(ctx, winrmClient)
+	exitStatus, stdout, stderr, err := c.executor().Execute(ctx, command)
 
 	if err != nil {
 		return err
-	}
-
-	if err2 != nil {
-		return err2
 	}
 
 	stdout = strings.TrimSpace(stdout)

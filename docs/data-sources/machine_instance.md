@@ -227,7 +227,7 @@ output "hyperv_machine_instance" {
 - `vm_firmware` (Block List, Max: 1) (see [below for nested schema](#nestedblock--vm_firmware))
 - `vm_processor` (Block List, Max: 1) (see [below for nested schema](#nestedblock--vm_processor))
 - `wait_for_ips_poll_period` (Number) The amount of time in seconds to wait between trying to get ip addresses for network cards on the virtual machine.
-- `wait_for_ips_timeout` (Number) The amount of time in seconds to wait before throwing an exception when trying to get ip addresses for network cards on the virtual machine.
+- `wait_for_ips_timeout` (Number) The amount of time in seconds to wait before throwing an exception when trying to get ip addresses for network cards on the virtual machine. Used at the end of create and update only; read never waits.
 - `wait_for_state_poll_period` (Number) The amount of time in seconds to wait between trying to change for the virtual machine to the desired state.
 - `wait_for_state_timeout` (Number) The amount of time in seconds to wait before throwing an exception when trying to change for the virtual machine to the desired state.
 
@@ -316,7 +316,7 @@ Optional:
 - `vmmq_queue_pairs` (Number) The number of Virtual Machine Multi-Queues to create for this VM.
 - `vmq_weight` (Number) Specifies whether virtual machine queue (VMQ) is to be enabled on the virtual network adapter. The relative weight describes the affinity of the virtual network adapter to use VMQ. Specify 0 to disable VMQ on the virtual network adapter. Valid values to use are between `1` to `100`.
 - `vrss_enabled` (Boolean) Should Virtual Receive Side Scaling be enabled. This configuration allows the load from a virtual network adapter to be distributed across multiple virtual processors in a virtual machine (VM), allowing the VM to process more network traffic more rapidly than it can with a single logical processor.
-- `wait_for_ips` (Boolean) Wait for the network card to be assigned an ip address.
+- `wait_for_ips` (Boolean) Wait for the network card to be assigned an ip address, at the end of create and update only; read (refresh, plan, data source) never waits and takes a single snapshot.
 
 Read-Only:
 

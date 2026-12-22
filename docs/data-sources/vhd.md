@@ -69,8 +69,10 @@ output "hyperv_vhd" {
 
 ### Read-Only
 
-- `exists` (Boolean)
+- `exists` (Boolean) Whether a virtual hard disk exists at `path`.
+- `file_size_bytes` (Number) Size of the disk file on storage in bytes. 0 when the disk does not exist.
 - `id` (String) The ID of this resource.
+- `size_bytes` (Number) Virtual (maximum) size of the disk in bytes, as reported by Get-VHD. 0 when the disk does not exist.
 
 <a id="nestedblock--timeouts"></a>
 ### Nested Schema for `timeouts`

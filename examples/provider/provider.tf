@@ -11,7 +11,6 @@ provider "hyperv" {
   cacert_path     = ""
   cert_path       = ""
   key_path        = ""
-  script_path     = "C:/Temp/terraform_%RAND%.cmd"
   timeout         = "30s"
 }
 

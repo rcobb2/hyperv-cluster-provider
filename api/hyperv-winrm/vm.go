@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"text/template"
 
-	"github.com/taliesins/terraform-provider-hyperv/api"
+	"github.com/rcobb2/hyperv-cluster-provider/api"
 )
 
 type existsVmArgs struct {
@@ -39,6 +39,20 @@ type createVmArgs struct {
 
 var createVmTemplate = template.Must(template.New("CreateVm").Parse(`
 $ErrorActionPreference = 'Stop'
+
+# Fork: on a clustered VM, Set-VM applies the change and then runs the
+# cluster's automatic configuration refresh, which fails over a WinRM network
+# logon ("The Update-ClusterVirtualMachineConfiguration command could not be
+# completed") even though the change itself is applied. Running the refresh
+# explicitly by VM ID works, so do that; any other Set-VM error still throws.
+function Invoke-SetVm($SetVmArgs) {
+	try { Set-Vm @SetVmArgs }
+	catch {
+		if ("$($_.Exception.Message)" -notlike '*Update-ClusterVirtualMachineConfiguration*') { throw }
+		$id = (Get-VM -Name $SetVmArgs.Name).Id
+		Update-ClusterVirtualMachineConfiguration -VMId $id | Out-Null
+	}
+}
 Import-Module Hyper-V
 $vm = '{{.VmJson}}' | ConvertFrom-Json
 $automaticCriticalErrorAction = [Microsoft.HyperV.PowerShell.CriticalErrorAction]$vm.AutomaticCriticalErrorAction
@@ -78,14 +92,14 @@ $SetVmArgs = @{}
 $SetVmArgs.Name=$vm.Name
 $SetVmArgs.StaticMemory=$true
 $SetVmArgs.MemoryStartupBytes=$vm.MemoryStartupBytes
-Set-Vm @SetVmArgs
+Invoke-SetVm $SetVmArgs
 
 $SetVmArgs = @{}
 $SetVmArgs.Name=$vm.Name
 $SetVmArgs.DynamicMemory=$true
 $SetVmArgs.MemoryMinimumBytes=$vm.MemoryMinimumBytes
 $SetVmArgs.MemoryMaximumBytes=$vm.MemoryMaximumBytes
-Set-Vm @SetVmArgs
+Invoke-SetVm $SetVmArgs
 
 $SetVmArgs = @{}
 $SetVmArgs.Name=$vm.Name
@@ -110,7 +124,7 @@ if ($vm.StaticMemory) {
 	$SetVmArgs.DynamicMemory = $vm.DynamicMemory
 }
 
-Set-Vm @SetVmArgs
+Invoke-SetVm $SetVmArgs
 
 `))
 
@@ -228,6 +242,20 @@ type updateVmArgs struct {
 
 var updateVmTemplate = template.Must(template.New("UpdateVm").Parse(`
 $ErrorActionPreference = 'Stop'
+
+# Fork: on a clustered VM, Set-VM applies the change and then runs the
+# cluster's automatic configuration refresh, which fails over a WinRM network
+# logon ("The Update-ClusterVirtualMachineConfiguration command could not be
+# completed") even though the change itself is applied. Running the refresh
+# explicitly by VM ID works, so do that; any other Set-VM error still throws.
+function Invoke-SetVm($SetVmArgs) {
+	try { Set-Vm @SetVmArgs }
+	catch {
+		if ("$($_.Exception.Message)" -notlike '*Update-ClusterVirtualMachineConfiguration*') { throw }
+		$id = (Get-VM -Name $SetVmArgs.Name).Id
+		Update-ClusterVirtualMachineConfiguration -VMId $id | Out-Null
+	}
+}
 Import-Module Hyper-V
 $vm = '{{.VmJson}}' | ConvertFrom-Json
 $automaticCriticalErrorAction = [Microsoft.HyperV.PowerShell.CriticalErrorAction]$vm.AutomaticCriticalErrorAction
@@ -247,14 +275,14 @@ $SetVmArgs = @{}
 $SetVmArgs.Name=$vm.Name
 $SetVmArgs.StaticMemory=$true
 $SetVmArgs.MemoryStartupBytes=$vm.MemoryStartupBytes
-Set-Vm @SetVmArgs
+Invoke-SetVm $SetVmArgs
 
 $SetVmArgs = @{}
 $SetVmArgs.Name=$vm.Name
 $SetVmArgs.DynamicMemory=$true
 $SetVmArgs.MemoryMinimumBytes=$vm.MemoryMinimumBytes
 $SetVmArgs.MemoryMaximumBytes=$vm.MemoryMaximumBytes
-Set-Vm @SetVmArgs
+Invoke-SetVm $SetVmArgs
 
 $SetVmArgs = @{}
 $SetVmArgs.Name=$vm.Name
@@ -279,7 +307,7 @@ if ($vm.StaticMemory) {
 	$SetVmArgs.DynamicMemory = $vm.DynamicMemory
 }
 
-Set-Vm @SetVmArgs
+Invoke-SetVm $SetVmArgs
 `))
 
 func (c *ClientConfig) UpdateVm(
@@ -356,4 +384,23 @@ func (c *ClientConfig) DeleteVm(ctx context.Context, name string) (err error) {
 	})
 
 	return err
+}
+
+type turnOffVmArgs struct {
+	Name string
+}
+
+// Fork: the fallback for a delete whose graceful Stop-VM did not reach
+// Off (see the safe delete notes in docs/DESIGN.md). A no-op if the VM is
+// already Off or gone.
+var turnOffVmTemplate = template.Must(template.New("TurnOffVm").Parse(`
+$ErrorActionPreference = 'Stop'
+Get-VM -Name '{{.Name}}*' | ?{$_.Name -eq '{{.Name}}' -and $_.State -ne 'Off'} | Stop-VM -TurnOff -Force
+`))
+
+// TurnOffVm powers the VM off without a guest shutdown (Stop-VM -TurnOff).
+func (c *ClientConfig) TurnOffVm(ctx context.Context, name string) (err error) {
+	return c.WinRmClient.RunFireAndForgetScript(ctx, turnOffVmTemplate, turnOffVmArgs{
+		Name: psSingleQuoted(name),
+	})
 }

@@ -155,4 +155,5 @@ type HypervVhdClient interface {
 	ResizeVhd(ctx context.Context, path string, size uint64) (err error)
 	GetVhd(ctx context.Context, path string) (result Vhd, err error)
 	DeleteVhd(ctx context.Context, path string) (err error)
+	ResetVhdDiskIdentifier(ctx context.Context, path string) (err error)
 }

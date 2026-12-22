@@ -7,7 +7,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/taliesins/terraform-provider-hyperv/api"
+	"github.com/rcobb2/hyperv-cluster-provider/api"
 )
 
 func dataSourceHyperVMachineInstance() *schema.Resource {
@@ -586,7 +586,7 @@ func dataSourceHyperVMachineInstance() *schema.Resource {
 							Type:        schema.TypeBool,
 							Optional:    true,
 							Default:     true,
-							Description: "Wait for the network card to be assigned an ip address. ",
+							Description: "Wait for the network card to be assigned an ip address, at the end of create and update only; read (refresh, plan, data source) never waits and takes a single snapshot.",
 						},
 						"ip_addresses": {
 							Type:        schema.TypeList,
@@ -945,12 +945,11 @@ func datasourceHyperVMachineInstanceRead(ctx context.Context, d *schema.Resource
 		return diag.FromErr(err)
 	}
 
-	networkAdaptersWaitForIps, waitForIpsTimeout, waitForIpsPollPeriod, err := api.ExpandVmNetworkAdapterWaitForIps(d)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	err = client.WaitForVmNetworkAdaptersIps(ctx, name, waitForIpsTimeout, waitForIpsPollPeriod, networkAdaptersWaitForIps)
+	// Read never waits for IP addresses (a running VM that reports none would
+	// block every plan/refresh until the timeout): one snapshot. The
+	// wait_for_ips flags are only carried over from config/state; the wait
+	// itself happens at the end of Create and Update.
+	networkAdaptersWaitForIps, _, _, err := api.ExpandVmNetworkAdapterWaitForIps(d)
 	if err != nil {
 		return diag.FromErr(err)
 	}
